@@ -17,7 +17,8 @@ class Av2Dataset(Dataset):
         radius: float = 150.0,
         train_mode: str = 'only_focal',
         use_raceline: bool = True,
-        use_raceline_velocity: bool = False
+        use_raceline_velocity: bool = False,
+        kd_targets: str = None,
     ):
         assert train_mode in ['only_focal', 'focal_and_scored']
         assert split in ['train', 'val', 'test']
@@ -36,6 +37,16 @@ class Av2Dataset(Dataset):
         print(
             f'data root: {data_root}/{split}, total number of files: {len(self.file_list)}'
         )
+        # distillation (kd_targets = path prefix of the teacher targets, <prefix>__<split>.npz from
+        # data/curation/distillation/kd_targets.py): 6 teacher modes in the scene's agent frame + their probabilities,
+        # looked up by scenario id; only for the plain single-origin dataset (the frame of the teachers' inference)
+        self.kd = None
+        if kd_targets and split != 'test':
+            assert list(sequence_origins) == [num_historical_steps], 'kd targets are in the frame of the single origin'
+            z = np.load(f'{kd_targets}__{split}.npz')
+            self.kd = {'index': {str(n): i for i, n in enumerate(z['names'])},
+                       'traj': z['kd_traj'], 'prob': z['kd_prob']}
+            print(f'kd targets: {kd_targets}__{split}.npz, {len(z["names"])} scenes')
 
     def __len__(self) -> int:
         return len(self.file_list)
@@ -43,6 +54,12 @@ class Av2Dataset(Dataset):
     def __getitem__(self, index: int):
         data = torch.load(self.file_list[index])
         data = self.process(data)
+        if self.kd is not None:
+            d = data[0]
+            i = self.kd['index'].get(str(d['scenario_id']), -1)
+            d['kd_valid'] = torch.tensor(i >= 0)
+            d['kd_traj'] = torch.from_numpy(self.kd['traj'][max(i, 0)].astype(np.float32))
+            d['kd_prob'] = torch.from_numpy(self.kd['prob'][max(i, 0)].astype(np.float32))
         return data
     
     def process(self, data):
@@ -298,6 +315,9 @@ def collate_fn(seq_batch):
         data['x_key_valid_mask'] = data['x_valid_mask'].any(-1)
         data['lane_key_valid_mask'] = data['lane_valid_mask'].any(-1)
 
+        if 'kd_traj' in batch[0]:
+            for key in ['kd_traj', 'kd_prob', 'kd_valid']:
+                data[key] = torch.stack([b[key] for b in batch])
         data['scenario_id'] = [b['scenario_id'] for b in batch]
         data['track_id'] = [b['track_id'] for b in batch]
 

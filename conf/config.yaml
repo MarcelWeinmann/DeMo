@@ -25,13 +25,21 @@ use_raceline_velocity: False
 use_speed_cap: False
 speed_cap_levels: [0, 60, 80, 100, 130]
 
+# distillation (data/curation/distillation): kd_targets = path prefix of the teacher targets (<prefix>__<split>.npz, 6 modes
+# + probabilities per scene); loss = kd_gt_weight * (DeMo's loss) + kd_weight * (1:1 matched smooth-L1 to the teacher
+# modes + soft cross entropy to their probabilities at temperature kd_tau), on both heads; off when kd_targets is empty
+kd_targets:
+kd_weight: 1.0
+kd_gt_weight: 0.5
+kd_tau: 1.0
+
 # trainer
 num_workers: 4
 gpus: 1  # when test, only use 1 gpu; when train/val, use 8 gpus
 sync_bn: true
-batch_size: 16
-epochs: 800
-warmup_epochs: 50
+batch_size: 128
+epochs: 200
+warmup_epochs: 10
 
 # optimizer
 lr: 0.003  

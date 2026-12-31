@@ -24,8 +24,20 @@ class Trainer(pl.LightningModule):
         warmup_epochs: int = 10,
         epochs: int = 60,
         weight_decay: float = 1e-4,
+        kd_weight: float = 1.0,
+        kd_gt_weight: float = 0.5,
+        kd_tau: float = 1.0,
     ) -> None:
         super(Trainer, self).__init__()
+        # distillation (active when the batch carries teacher targets, datamodule kd_targets): loss =
+        # kd_gt_weight * DeMo's loss + kd_weight * sum over both heads of [smooth L1 between the student's 6 modes and the
+        # teacher's 6 modes, matched 1:1 by the permutation with the smallest summed mean L2 distance, + soft cross
+        # entropy of the student's mode logits to the matched teacher probabilities sharpened / softened by 1 / kd_tau]
+        self.kd_weight = kd_weight
+        self.kd_gt_weight = kd_gt_weight
+        self.kd_tau = kd_tau
+        import itertools
+        self.register_buffer("kd_perms", torch.tensor(list(itertools.permutations(range(6)))), persistent=False)
         self.warmup_epochs = warmup_epochs
         self.epochs = epochs
         self.lr = lr
@@ -81,6 +93,26 @@ class Trainer(pl.LightningModule):
             probs.append(prob)
 
         return predictions, probs
+
+    def kd_loss(self, traj, logits, data):
+        """traj (B, 6, T, >=2), logits (B, 6) of one head; teacher data['kd_traj'] (B, 6, T, 2), data['kd_prob'] (B, 6)."""
+        ok = data["kd_valid"]
+        if not ok.any():
+            z = traj.sum() * 0.0
+            return z, z
+        s, tt, q = traj[ok][..., :2], data["kd_traj"][ok], data["kd_prob"][ok]
+        with torch.no_grad():
+            cost = torch.norm(s[:, :, None] - tt[:, None], dim=-1).mean(-1)                # (b, 6 student, 6 teacher)
+            P = self.kd_perms                                                            # (720, 6)
+            tot = cost[:, torch.arange(6, device=cost.device)[None], P].sum(-1)          # (b, 720)
+            perm = P[tot.argmin(-1)]                                                     # (b, 6): student i <- teacher perm[i]
+        tm = torch.gather(tt, 1, perm[:, :, None, None].expand_as(tt))
+        reg = F.smooth_l1_loss(s, tm)
+        qm = torch.gather(q, 1, perm)
+        qm = qm.clamp(min=1e-6) ** (1.0 / self.kd_tau)
+        qm = qm / qm.sum(-1, keepdim=True)
+        cls = -(qm * F.log_softmax(logits[ok], dim=-1)).sum(-1).mean()
+        return reg, cls
 
     def cal_loss(self, out, data, tag=''):
         y_hat, pi, y_hat_others = out["y_hat"], out["pi"], out["y_hat_others"]
@@ -141,6 +173,15 @@ class Trainer(pl.LightningModule):
                 new_agent_reg_loss + dense_reg_loss + new_pi_reg_loss
         loss = loss + laplace_loss + laplace_loss_new
 
+        kd = None
+        if "kd_traj" in data:
+            r1, c1 = self.kd_loss(y_hat, pi, data)
+            kd = {"kd_reg": r1, "kd_cls": c1}
+            if new_y_hat is not None:
+                r2, c2 = self.kd_loss(new_y_hat, new_pi, data)
+                kd.update({"kd_reg_new": r2, "kd_cls_new": c2})
+            loss = self.kd_gt_weight * loss + self.kd_weight * sum(kd.values())
+
         disp_dict = {
             f"{tag}loss": loss.item(),
             f"{tag}reg_loss": agent_reg_loss.item(),
@@ -155,6 +196,9 @@ class Trainer(pl.LightningModule):
             disp_dict[f"{tag}reg_loss_new_pi"] = new_pi_reg_loss.item()
         if dense_predict is not None:
             disp_dict[f"{tag}reg_loss_dense"] = dense_reg_loss.item()
+        if kd is not None:
+            for k, v in kd.items():
+                disp_dict[f"{tag}{k}"] = v.item()
 
         return loss, disp_dict
 

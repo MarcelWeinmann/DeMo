@@ -11,7 +11,8 @@ from importlib import import_module
 def main(conf):
     pl.seed_everything(conf.seed)
     output_dir = HydraConfig.get().runtime.output_dir
-    checkpoint = to_absolute_path("ckpts/DeMo.ckpt")  # TODO change to your checkpoint
+    # checkpoint=<path> on the command line overrides the default below
+    checkpoint = to_absolute_path(conf.checkpoint or "/dev_ws/src/tam_deep_prediction/models/DeMo/DeMo/outputs/change_av2_default_baseline_default/20261103-054416/checkpoints/last.ckpt")  # TODO change to your checkpoint
     assert os.path.exists(checkpoint), f"Checkpoint {checkpoint} does not exist"
 
     trainer = pl.Trainer(
